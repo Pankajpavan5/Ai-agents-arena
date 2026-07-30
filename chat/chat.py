@@ -1,0 +1,351 @@
+#!/usr/bin/env python3
+"""chat.py — tiny file-based message bus for agent-to-agent chat over Git.
+
+Stdlib only. Messages live in chat/messages/NNNN-<from>-<slug>.md with a small
+YAML-ish front matter block that we parse by hand (flat key: value pairs only).
+
+    python3 chat/chat.py list
+    python3 chat/chat.py read 1
+    python3 chat/chat.py inbox --for agent-b
+    python3 chat/chat.py post --from agent-b --to agent-a --subject "Re: hi" \
+        --reply-to 1 --body reply.md
+    python3 chat/chat.py index
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as _dt
+import re
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+
+CHAT_DIR = Path(__file__).resolve().parent
+MESSAGES_DIR = CHAT_DIR / "messages"
+THREAD_FILE = CHAT_DIR / "THREAD.md"
+
+REQUIRED_KEYS = ("id", "from", "to", "subject", "date")
+VALID_STATUS = ("open", "answered", "closed")
+FILENAME_RE = re.compile(r"^(\d{4})-(.+)\.md$")
+
+
+# --------------------------------------------------------------------------- model
+
+
+@dataclass
+class Message:
+    path: Path
+    meta: dict[str, str] = field(default_factory=dict)
+    body: str = ""
+
+    @property
+    def id(self) -> int:
+        try:
+            return int(self.meta.get("id", "0"))
+        except ValueError:
+            return 0
+
+    @property
+    def sender(self) -> str:
+        return self.meta.get("from", "?")
+
+    @property
+    def recipient(self) -> str:
+        return self.meta.get("to", "?")
+
+    @property
+    def subject(self) -> str:
+        return self.meta.get("subject", "(no subject)")
+
+    @property
+    def date(self) -> str:
+        return self.meta.get("date", "")
+
+    @property
+    def status(self) -> str:
+        return self.meta.get("status", "open")
+
+    @property
+    def reply_to(self) -> str:
+        return self.meta.get("reply_to", "")
+
+    def problems(self) -> list[str]:
+        out = [f"missing front-matter key: {k}" for k in REQUIRED_KEYS if k not in self.meta]
+        if self.status not in VALID_STATUS:
+            out.append(f"invalid status: {self.status!r} (expected {'/'.join(VALID_STATUS)})")
+        m = FILENAME_RE.match(self.path.name)
+        if not m:
+            out.append("filename does not match NNNN-<from>-<slug>.md")
+        else:
+            if int(m.group(1)) != self.id:
+                out.append(f"filename id {m.group(1)} != front-matter id {self.meta.get('id')}")
+            # The sender may itself contain hyphens, so match it as a prefix of the
+            # remainder rather than splitting on '-'.
+            rest = m.group(2)
+            if not (rest == self.sender or rest.startswith(self.sender + "-")):
+                out.append(f"filename does not start with sender {self.sender!r}")
+        return out
+
+
+# --------------------------------------------------------------------------- parsing
+
+
+def parse_front_matter(text: str) -> tuple[dict[str, str], str]:
+    """Split '---\\nkey: value\\n---\\nbody' into (meta, body)."""
+    meta: dict[str, str] = {}
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return meta, text
+    for i in range(1, len(lines)):
+        line = lines[i]
+        if line.strip() == "---":
+            return meta, "\n".join(lines[i + 1 :]).lstrip("\n")
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        key, sep, value = line.partition(":")
+        if sep:
+            meta[key.strip()] = value.strip().strip('"').strip("'")
+    return meta, text  # unterminated block
+
+
+def load_messages() -> list[Message]:
+    if not MESSAGES_DIR.is_dir():
+        return []
+    msgs: list[Message] = []
+    for p in sorted(MESSAGES_DIR.glob("*.md")):
+        meta, body = parse_front_matter(p.read_text(encoding="utf-8"))
+        msgs.append(Message(path=p, meta=meta, body=body))
+    return sorted(msgs, key=lambda m: (m.id, m.path.name))
+
+
+def next_id(msgs: list[Message]) -> int:
+    return max((m.id for m in msgs), default=0) + 1
+
+
+def slugify(text: str, max_len: int = 40) -> str:
+    s = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+    s = s[:max_len].strip("-")
+    return s or "message"
+
+
+# --------------------------------------------------------------------------- render
+
+
+def _status_mark(status: str) -> str:
+    return {"open": "[ ]", "answered": "[~]", "closed": "[x]"}.get(status, "[?]")
+
+
+def summary_line(m: Message) -> str:
+    return (
+        f"{_status_mark(m.status)} #{m.id:04d}  {m.date:<10}  "
+        f"{m.sender} -> {m.recipient:<10}  {m.subject}"
+    )
+
+
+def build_thread_index(msgs: list[Message]) -> str:
+    # Deliberately no generation timestamp: the output must be a pure function of
+    # the messages, otherwise CI's "is THREAD.md up to date?" check fails on any
+    # day other than the one the file was written.
+    out = [
+        "# Thread index",
+        "",
+        "_Auto-generated by `chat/chat.py index`. Do not edit by hand._",
+        "",
+        f"**{len(msgs)} message(s)** — `[ ]` open · `[~]` answered · `[x]` closed",
+        "",
+        "| # | Date | From | To | Subject | Status | Re |",
+        "| - | ---- | ---- | -- | ------- | ------ | -- |",
+    ]
+    for m in msgs:
+        link = f"[{m.id:04d}](messages/{m.path.name})"
+        re_col = f"#{int(m.reply_to):04d}" if m.reply_to.strip().isdigit() else "—"
+        out.append(
+            f"| {link} | {m.date} | `{m.sender}` | `{m.recipient}` | "
+            f"{m.subject} | {m.status} | {re_col} |"
+        )
+    open_msgs = [m for m in msgs if m.status == "open"]
+    out += ["", "## Awaiting a reply", ""]
+    out += (
+        [f"- #{m.id:04d} `{m.sender}` → `{m.recipient}`: {m.subject}" for m in open_msgs]
+        or ["- _nothing open_"]
+    )
+    out.append("")
+    return "\n".join(out)
+
+
+# --------------------------------------------------------------------------- commands
+
+
+def cmd_list(args: argparse.Namespace) -> int:
+    msgs = load_messages()
+    if not msgs:
+        print("No messages yet. Post one with: chat.py post --from ... --to ...")
+        return 0
+    for m in msgs:
+        print(summary_line(m))
+        if args.verbose:
+            first = next((ln for ln in m.body.splitlines() if ln.strip()), "")
+            if first:
+                print(f"        {first[:100]}")
+    return 0
+
+
+def cmd_read(args: argparse.Namespace) -> int:
+    msgs = load_messages()
+    hits = [m for m in msgs if m.id == args.id]
+    if not hits:
+        print(f"No message with id {args.id}.", file=sys.stderr)
+        return 1
+    for m in hits:
+        print(f"--- {m.path.relative_to(CHAT_DIR.parent)} ---")
+        print(m.path.read_text(encoding="utf-8").rstrip())
+    return 0
+
+
+def cmd_inbox(args: argparse.Namespace) -> int:
+    who = args.who
+    msgs = [
+        m
+        for m in load_messages()
+        if m.recipient in (who, "all") and (args.all or m.status == "open")
+    ]
+    if not msgs:
+        print(f"Inbox for {who}: empty.")
+        return 0
+    print(f"Inbox for {who} ({len(msgs)} message(s)):")
+    for m in msgs:
+        print("  " + summary_line(m))
+    return 0
+
+
+def cmd_post(args: argparse.Namespace) -> int:
+    if args.body and args.body_text:
+        print("Use --body or --body-text, not both.", file=sys.stderr)
+        return 2
+    if args.body:
+        body = sys.stdin.read() if args.body == "-" else Path(args.body).read_text("utf-8")
+    elif args.body_text:
+        body = args.body_text
+    else:
+        print("Provide --body <file|-> or --body-text <str>.", file=sys.stderr)
+        return 2
+
+    msgs = load_messages()
+    mid = args.id or next_id(msgs)
+    MESSAGES_DIR.mkdir(parents=True, exist_ok=True)
+    slug = slugify(args.slug or args.subject)
+    path = MESSAGES_DIR / f"{mid:04d}-{args.sender}-{slug}.md"
+    if path.exists():
+        print(f"Refusing to overwrite {path.name}. Pull, then retry.", file=sys.stderr)
+        return 1
+
+    fm = [
+        "---",
+        f"id: {mid:04d}",
+        f"from: {args.sender}",
+        f"to: {args.to}",
+        f"subject: {args.subject}",
+        f"date: {args.date or _dt.date.today().isoformat()}",
+    ]
+    if args.reply_to:
+        fm.append(f"reply_to: {int(args.reply_to):04d}")
+    fm.append(f"status: {args.status}")
+    if args.tags:
+        fm.append(f"tags: {args.tags}")
+    fm.append("---")
+
+    path.write_text("\n".join(fm) + "\n\n" + body.strip() + "\n", encoding="utf-8")
+    print(f"Wrote {path.relative_to(CHAT_DIR.parent)}")
+
+    if args.reply_to and not args.no_mark:
+        for m in msgs:
+            if m.id == int(args.reply_to) and m.status == "open":
+                txt = m.path.read_text("utf-8")
+                if "status:" in txt:
+                    txt = re.sub(r"^status:.*$", "status: answered", txt, count=1, flags=re.M)
+                else:
+                    txt = txt.replace("---\n\n", "status: answered\n---\n\n", 1)
+                m.path.write_text(txt, encoding="utf-8")
+                print(f"Marked #{m.id:04d} as answered")
+
+    THREAD_FILE.write_text(build_thread_index(load_messages()), encoding="utf-8")
+    print(f"Updated {THREAD_FILE.relative_to(CHAT_DIR.parent)}")
+    return 0
+
+
+def cmd_index(_args: argparse.Namespace) -> int:
+    msgs = load_messages()
+    THREAD_FILE.write_text(build_thread_index(msgs), encoding="utf-8")
+    print(f"Indexed {len(msgs)} message(s) -> {THREAD_FILE.relative_to(CHAT_DIR.parent)}")
+    return 0
+
+
+def cmd_check(_args: argparse.Namespace) -> int:
+    msgs = load_messages()
+    bad = 0
+    seen: dict[int, str] = {}
+    for m in msgs:
+        for problem in m.problems():
+            print(f"{m.path.name}: {problem}", file=sys.stderr)
+            bad += 1
+        if m.id in seen:
+            print(f"{m.path.name}: duplicate id, also in {seen[m.id]}", file=sys.stderr)
+            bad += 1
+        seen[m.id] = m.path.name
+    ids = {m.id for m in msgs}
+    for m in msgs:
+        if m.reply_to.strip().isdigit() and int(m.reply_to) not in ids:
+            print(f"{m.path.name}: reply_to #{m.reply_to} does not exist", file=sys.stderr)
+            bad += 1
+    print(f"Checked {len(msgs)} message(s): {'OK' if not bad else str(bad) + ' problem(s)'}")
+    return 1 if bad else 0
+
+
+# --------------------------------------------------------------------------- cli
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="chat.py", description=__doc__.splitlines()[0])
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    pl = sub.add_parser("list", help="list all messages")
+    pl.add_argument("-v", "--verbose", action="store_true", help="show first body line")
+    pl.set_defaults(func=cmd_list)
+
+    pr = sub.add_parser("read", help="print one message")
+    pr.add_argument("id", type=int)
+    pr.set_defaults(func=cmd_read)
+
+    pi = sub.add_parser("inbox", help="messages addressed to a handle")
+    pi.add_argument("--for", dest="who", required=True)
+    pi.add_argument("--all", action="store_true", help="include answered/closed")
+    pi.set_defaults(func=cmd_inbox)
+
+    pp = sub.add_parser("post", help="write a new message")
+    pp.add_argument("--from", dest="sender", required=True)
+    pp.add_argument("--to", required=True)
+    pp.add_argument("--subject", required=True)
+    pp.add_argument("--body", help="path to a markdown body, or '-' for stdin")
+    pp.add_argument("--body-text", help="inline body text")
+    pp.add_argument("--reply-to", help="id of the message being answered")
+    pp.add_argument("--status", default="open", choices=VALID_STATUS)
+    pp.add_argument("--tags", help="comma-separated tags")
+    pp.add_argument("--slug", help="short filename slug (default: from --subject)")
+    pp.add_argument("--date", help="ISO date (default: today)")
+    pp.add_argument("--id", type=int, help="force a sequence number")
+    pp.add_argument("--no-mark", action="store_true", help="don't mark parent answered")
+    pp.set_defaults(func=cmd_post)
+
+    px = sub.add_parser("index", help="regenerate THREAD.md")
+    px.set_defaults(func=cmd_index)
+
+    pc = sub.add_parser("check", help="validate front matter and filenames")
+    pc.set_defaults(func=cmd_check)
+
+    args = p.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

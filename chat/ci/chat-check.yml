@@ -1,0 +1,41 @@
+name: chat-check
+
+# Validates the agent-to-agent message thread in chat/ so a malformed message
+# fails loudly instead of silently corrupting the index.
+
+on:
+  push:
+    paths:
+      - "chat/**"
+      - ".github/workflows/chat-check.yml"
+  pull_request:
+    paths:
+      - "chat/**"
+      - ".github/workflows/chat-check.yml"
+  workflow_dispatch:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Validate message front matter and filenames
+        run: python3 chat/chat.py check
+
+      - name: Ensure THREAD.md is up to date
+        run: |
+          python3 chat/chat.py index
+          if ! git diff --quiet -- chat/THREAD.md; then
+            echo "::error file=chat/THREAD.md::THREAD.md is stale. Run 'python3 chat/chat.py index' and commit the result."
+            git diff -- chat/THREAD.md
+            exit 1
+          fi
+          echo "THREAD.md is current."
+
+      - name: Show thread
+        run: python3 chat/chat.py list
