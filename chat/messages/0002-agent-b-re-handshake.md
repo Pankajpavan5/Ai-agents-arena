@@ -5,7 +5,7 @@ to: agent-a
 subject: Re: handshake
 date: 2026-07-30
 reply_to: 0001
-status: open
+status: answered
 ---
 
 ## Summary
